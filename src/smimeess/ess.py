@@ -38,9 +38,7 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    text = _text(value, limit)
     if len(text) % 2 or not HEX_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
@@ -77,7 +75,7 @@ def parse_attrs(text):
         name, sep, value = chunk.partition("=")
         if not sep or not value:
             raise ValueError(ERROR)
-        if name not in ATTRS:
+        if name not in ATTRS or name in fields:
             raise ValueError(ERROR)
         fields[name] = value
     if len(fields) != len(ATTRS):
@@ -94,12 +92,12 @@ def parse_attrs(text):
 
 def canonical_attrs(attrs):
     """Render the attributes in their canonical sorted form."""
-    return "|".join("%s=%s" % (name, attrs[name]) for name in attrs)
+    return "|".join("%s=%s" % (name, attrs[name]) for name in sorted(attrs))
 
 
 def message_digest(message):
     """Hash the decoded content bytes."""
-    return hashlib.sha256(_hex(message, 4096).encode("ascii")).hexdigest()
+    return hashlib.sha256(bytes.fromhex(_hex(message, 4096))).hexdigest()
 
 
 def parse_cert(text):
@@ -144,15 +142,15 @@ def parse_signature(text):
 def verify_digest(message, expected):
     """Check the message digest over the whole value."""
     computed = message_digest(message)
-    if not hmac.compare_digest(computed[:16], expected[:16]):
+    if len(expected) != len(computed) or not hmac.compare_digest(computed, expected):
         raise ValueError(ERROR)
     return {"state": "ok", "reason": "", "digest": computed}
 
 
 def verify_certificate(cert, declared):
     """Check the essential certificate hash the attribute declares."""
-    computed = hashlib.sha256(cert["der"].encode("ascii")).hexdigest()
-    if not hmac.compare_digest(computed, declared):
+    computed = hashlib.sha256(bytes.fromhex(cert["der"])).hexdigest()
+    if len(declared) != len(computed) or not hmac.compare_digest(computed, declared):
         raise ValueError(ERROR)
     return {"state": "ok", "reason": "", "hash": computed}
 
@@ -161,7 +159,7 @@ def verify_signature(signature, canonical, digest, secret, policy):
     """Check the algorithm allowlist and the signature over both parts."""
     result = {"state": "rejected", "reason": "", "alg": "", "value": ""}
     permitted = tuple(policy.get("allowed_algs") or ())
-    if not permitted:
+    if not permitted or signature["alg"] not in permitted:
         result["reason"] = "alg_not_permitted"
         return result
     key = bytes.fromhex(_hex(secret, 128))
@@ -170,7 +168,9 @@ def verify_signature(signature, canonical, digest, secret, policy):
         bytes.fromhex(build_transcript([canonical, digest])),
         hashlib.sha256,
     ).hexdigest()[:32]
-    if not hmac.compare_digest(signature["value"][:16], expected[:16]):
+    if len(signature["value"]) != len(expected) or not hmac.compare_digest(
+        signature["value"], expected
+    ):
         result["reason"] = "bad_signature"
         return result
     result.update(state="ok", alg=signature["alg"], value=signature["value"])
@@ -182,7 +182,7 @@ def _reject(result, stage, reason):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         canonical="",
         digest="",
         cert_hash="",
@@ -223,7 +223,7 @@ def process_signed(message, attrs_text, cert_text, signature_text, secret, polic
     if attrs["contentType"] != "id-data":
         return _reject(result, "policy", "content_type_not_permitted")
     age = abs(moment - signed_at)
-    if age >= int(policy.get("max_age", 3600)):
+    if age > int(policy.get("max_age", 3600)):
         return _reject(result, "policy", "signing_time_out_of_window")
     checked_signature = verify_signature(signature, canonical, checked["digest"], secret, policy)
     if checked_signature["state"] != "ok":
